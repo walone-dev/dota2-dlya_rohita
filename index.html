@@ -1942,6 +1942,7 @@ const LETTERS = ["А", "Б", "В", "Г"];
 const PASS_SCORE = 8; // Минимум 8 из 10 (не более 2 ошибок)
 const QUESTION_TIME_LIMIT = 60; // Секунд на 1 вопрос (Анти-ИИ таймер)
 const MAX_FOCUS_VIOLATIONS = 2; // 1 — предупреждение, 2 — аннулирование попытки
+const COOLDOWN_STEPS_SEC = [120, 300, 600]; // 2 мин -> 5 мин -> 10 мин после провалов
 const STORAGE_KEY = "dota2_7day_course_progress_v1";
 const IDB_NAME = "dota2_7day_course_db";
 const IDB_STORE = "progress";
@@ -2046,7 +2047,7 @@ const I18N = {
     ctaRetryBtn: "Пройти тест заново →",
     viewReviewBtn: "Разбор ответов",
     viewLastAttemptBtn: "Прошлая попытка",
-    pauseQuizBtn: "← Выйти к уроку (прогресс сохранится)",
+    pauseQuizBtn: "← Прервать тест",
     quizKicker: "День {day} · Ролик {vid}: {topic}",
     quizStep: "Вопрос {cur} из {total}",
     quizHint: "Проходной балл: ≥ 8/10 · Разбор в конце",
@@ -2142,6 +2143,13 @@ const I18N = {
     flagCopy: "⚠️ Копир.: {n}",
     flagTimeouts: "⏱ Таймаутов: {n}",
     flagMultiMon: "🖥️ 2 мон.",
+    flagSpeedClick: "⚡ Прокликивание",
+    cooldownBtn: "⏳ Пересдача через {time}",
+    cooldownBadge: "⏳ Пауза {time}",
+    cooldownToast: "Подождите {time} перед пересдачей — пересмотрите видео!",
+    cooldownHint: "Кулдаун защиты от перебора (2 → 5 → 10 мин). Используйте это время, чтобы пересмотреть видео урока.",
+    reviewLockedTitle: "🔒 Разбор вопросов скрыт до сдачи теста (≥ 8/10)",
+    reviewLockedDesc: "Чтобы исключить перебор ответов методом исключения, список верных и ошибочных вопросов открывается только после успешной сдачи теста. Пересмотрите ролик и попробуйте снова — вопросы и варианты ответов перемешаются.",
     histSecPerQ: "{sec}с/вопр",
     histDayLesson: "День {day} · Ролик {vid}: {topic}"
   },
@@ -2240,7 +2248,7 @@ const I18N = {
     ctaRetryBtn: "Пройти тест заново →",
     viewReviewBtn: "Розбір відповідей",
     viewLastAttemptBtn: "Минула спроба",
-    pauseQuizBtn: "← Вийти до уроку (прогрес збережеться)",
+    pauseQuizBtn: "← Перервати тест",
     quizKicker: "День {day} · Ролик {vid}: {topic}",
     quizStep: "Питання {cur} із {total}",
     quizHint: "Прохідний бал: ≥ 8/10 · Розбір у кінці",
@@ -2336,6 +2344,13 @@ const I18N = {
     flagCopy: "⚠️ Копіюв.: {n}",
     flagTimeouts: "⏱ Таймаутів: {n}",
     flagMultiMon: "🖥️ 2 мон.",
+    flagSpeedClick: "⚡ Проклікування",
+    cooldownBtn: "⏳ Перездача через {time}",
+    cooldownBadge: "⏳ Пауза {time}",
+    cooldownToast: "Зачекайте {time} перед перездачею — перегляньте відео!",
+    cooldownHint: "Кулдаун захисту від перебору (2 → 5 → 10 хв). Використайте цей час, щоб переглянути відео уроку.",
+    reviewLockedTitle: "🔒 Розбір питань приховано до складання тесту (≥ 8/10)",
+    reviewLockedDesc: "Щоб унеможливити перебір відповідей методом виключення, список правильних і хибних питань відкривається лише після успішного складання тесту. Перегляньте ролик і спробуйте ще раз — питання та варіанти відповідей перемішаються.",
     histSecPerQ: "{sec}с/пит",
     histDayLesson: "День {day} · Ролик {vid}: {topic}"
   }
@@ -2416,24 +2431,26 @@ function indexCourseData(courseObj, answersObj) {
 
 function defaultAnalytics() {
   return {
-    history: [], // { id, ts, score, status, durationSec, avgSec, timeouts, focusLosses, copyAttempts, device, multiMonitor, reason }
+    history: [], // { id, ts, score, status, durationSec, avgSec, timeouts, focusLosses, copyAttempts, speedClick, device, multiMonitor, reason }
     totalFocusLosses: 0,
     totalCopyAttempts: 0,
     totalAnnulled: 0,
+    totalSpeedClicks: 0,
     totalTimeSec: 0
   };
 }
 
 function defaultState() {
   return {
-    version: 4,
+    version: 5,
     lang: preUnlockLang === "uk" ? "uk" : "ru", // "ru" | "uk"
     updatedAt: 0,
     unlockedIndex: 0, // 0..21 (21 means all 21 lessons passed)
-    completedLessons: {}, // lessonId -> { bestScore, lastScore, passed, lastPassed, attempts, lastOrder, lastAnswers, completedAt }
+    completedLessons: {}, // lessonId -> { bestScore, lastScore, passed, lastPassed, attempts, lastOrder, lastOptionOrders, lastAnswers, completedAt }
+    cooldowns: {}, // lessonId -> { until: epochMs, failStreak: number }
     openedVideos: {}, // lessonId -> true
     practiceChecked: {}, // "d1p0" -> true
-    inProgressTest: null, // { lessonId, currentIndex, questionOrder, answers, selectedOption }
+    inProgressTest: null, // { lessonId, currentIndex, questionOrder, optionOrders, answers, selectedOption }
     analytics: defaultAnalytics(),
     lastView: "dashboard", // "dashboard" | "lesson" | "quiz" | "results" | "analytics"
     lastLessonId: null
@@ -2466,7 +2483,7 @@ const proctor = {
   lessonId: null,
   startedAt: 0,
   questionStartedAt: 0,
-  questionTimes: [],
+  questionTimesMs: [],
   timeouts: 0,
   focusLosses: 0,
   copyAttempts: 0,
@@ -2478,6 +2495,101 @@ const proctor = {
   warningText: "",
   timerId: null
 };
+
+let cooldownTickId = null;
+
+function createRandomOptionOrders(count) {
+  const list = [];
+  for (let i = 0; i < count; i++) {
+    const arr = [0, 1, 2, 3];
+    for (let j = 3; j > 0; j--) {
+      const k = Math.floor(Math.random() * (j + 1));
+      [arr[j], arr[k]] = [arr[k], arr[j]];
+    }
+    list.push(arr);
+  }
+  return list;
+}
+
+function isValidOptionOrders(orders, count) {
+  return Array.isArray(orders) && orders.length === count && orders.every(o => isValidOrder(o, 4));
+}
+
+function getCooldownRemainingSec(lessonId) {
+  if (!state.cooldowns || !state.cooldowns[lessonId]) return 0;
+  if (isLessonCompleted(lessonId)) return 0; // No cooldown on already-passed lessons
+  const remMs = state.cooldowns[lessonId].until - Date.now();
+  return remMs > 0 ? Math.ceil(remMs / 1000) : 0;
+}
+
+function formatMMSS(sec) {
+  const s = Math.max(0, Math.ceil(sec || 0));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
+}
+
+function applyFailCooldown(lessonId) {
+  if (isLessonCompleted(lessonId)) return;
+  if (!state.cooldowns) state.cooldowns = {};
+  const prevStreak = state.cooldowns[lessonId] ? (Number(state.cooldowns[lessonId].failStreak) || 0) : 0;
+  const streak = prevStreak + 1;
+  const waitSec = COOLDOWN_STEPS_SEC[Math.min(streak - 1, COOLDOWN_STEPS_SEC.length - 1)];
+  state.cooldowns[lessonId] = {
+    until: Date.now() + waitSec * 1000,
+    failStreak: streak
+  };
+}
+
+function clearCooldown(lessonId) {
+  if (state.cooldowns && state.cooldowns[lessonId]) {
+    delete state.cooldowns[lessonId];
+  }
+}
+
+function isSpeedClickAttempt(timesMs) {
+  if (!Array.isArray(timesMs) || timesMs.length === 0) return false;
+  const totalMs = timesMs.reduce((a, b) => a + b, 0);
+  const avgMs = totalMs / timesMs.length;
+  const ultraFast = timesMs.filter(ms => ms < 2000).length;
+  return avgMs < 3000 || ultraFast >= 4;
+}
+
+function syncCooldownTicker() {
+  if (cooldownTickId) {
+    clearInterval(cooldownTickId);
+    cooldownTickId = null;
+  }
+  if (!isUnlocked || ui.view === "quiz") return;
+  const hasAnyActive = Object.keys(state.cooldowns || {}).some(lid => getCooldownRemainingSec(lid) > 0);
+  if (!hasAnyActive) return;
+
+  cooldownTickId = setInterval(() => {
+    let anyLeft = false;
+    let expiredJustNow = false;
+    document.querySelectorAll("[data-cooldown-lesson]").forEach(el => {
+      const lid = el.getAttribute("data-cooldown-lesson");
+      const rem = getCooldownRemainingSec(lid);
+      if (rem > 0) {
+        anyLeft = true;
+        const mode = el.getAttribute("data-cooldown-mode") || "btn";
+        el.textContent = mode === "badge"
+          ? t("cooldownBadge", { time: formatMMSS(rem) })
+          : t("cooldownBtn", { time: formatMMSS(rem) });
+      } else {
+        expiredJustNow = true;
+      }
+    });
+    if (expiredJustNow) {
+      clearInterval(cooldownTickId);
+      cooldownTickId = null;
+      render();
+    } else if (!anyLeft) {
+      clearInterval(cooldownTickId);
+      cooldownTickId = null;
+    }
+  }, 1000);
+}
 
 function detectDeviceEnv() {
   let isDesktop = true;
@@ -2553,7 +2665,7 @@ function startProctor(lessonId) {
   proctor.lessonId = lessonId;
   proctor.startedAt = now;
   proctor.questionStartedAt = now;
-  proctor.questionTimes = [];
+  proctor.questionTimesMs = [];
   proctor.timeouts = 0;
   proctor.focusLosses = 0;
   proctor.copyAttempts = 0;
@@ -2603,12 +2715,17 @@ function startProctor(lessonId) {
 
 function annulQuizAttempt(reason) {
   const lessonId = proctor.lessonId || ui.lessonId;
-  const durationSec = Math.max(1, Math.round((Date.now() - (proctor.startedAt || Date.now())) / 1000));
-  const answeredCount = proctor.questionTimes.length;
-  const avgSec = answeredCount > 0 ? Math.round((durationSec / answeredCount) * 10) / 10 : durationSec;
+  const totalMs = Math.max(100, Date.now() - (proctor.startedAt || Date.now()));
+  const durationSec = Math.max(1, Math.round(totalMs / 1000));
+  const answeredCount = proctor.questionTimesMs.length;
+  const avgSec = answeredCount > 0
+    ? Math.round((proctor.questionTimesMs.reduce((a, b) => a + b, 0) / answeredCount) / 100) / 10
+    : durationSec;
+  const speedClick = answeredCount >= 4 && isSpeedClickAttempt(proctor.questionTimesMs);
 
   if (!state.analytics) state.analytics = defaultAnalytics();
   state.analytics.totalAnnulled = (state.analytics.totalAnnulled || 0) + 1;
+  if (speedClick) state.analytics.totalSpeedClicks = (state.analytics.totalSpeedClicks || 0) + 1;
   recordAnalyticsAttempt({
     id: lessonId,
     ts: Date.now(),
@@ -2619,11 +2736,13 @@ function annulQuizAttempt(reason) {
     timeouts: proctor.timeouts,
     focusLosses: proctor.focusLosses,
     copyAttempts: proctor.copyAttempts,
+    speedClick,
     device: proctor.isDesktop ? "pc" : "mobile",
     multiMonitor: proctor.multiMonitor,
     reason
   });
 
+  applyFailCooldown(lessonId);
   state.inProgressTest = null;
   stopProctor(true);
   ui.view = "lesson";
@@ -2722,11 +2841,12 @@ function tryReadSessionFallback() {
 function encodeProgressCode(st) {
   const an = st.analytics || defaultAnalytics();
   const compact = {
-    v: 4,
+    v: 5,
     l: st.lang === "uk" ? "uk" : "ru",
     ts: st.updatedAt || Date.now(),
     u: st.unlockedIndex || 0,
     c: st.completedLessons || {},
+    cd: st.cooldowns || {},
     o: st.openedVideos || {},
     p: st.practiceChecked || {},
     t: st.inProgressTest || null,
@@ -2735,6 +2855,7 @@ function encodeProgressCode(st) {
       fl: an.totalFocusLosses || 0,
       ca: an.totalCopyAttempts || 0,
       an: an.totalAnnulled || 0,
+      sc: an.totalSpeedClicks || 0,
       tt: an.totalTimeSec || 0
     },
     lv: st.lastView || "dashboard",
@@ -2764,6 +2885,7 @@ function decodeProgressCode(codeStr) {
         totalFocusLosses: obj.a.fl || 0,
         totalCopyAttempts: obj.a.ca || 0,
         totalAnnulled: obj.a.an || 0,
+        totalSpeedClicks: obj.a.sc || 0,
         totalTimeSec: obj.a.tt || 0
       }
     : undefined;
@@ -2772,6 +2894,7 @@ function decodeProgressCode(codeStr) {
     updatedAt: obj.ts,
     unlockedIndex: obj.u,
     completedLessons: obj.c,
+    cooldowns: obj.cd,
     openedVideos: obj.o,
     practiceChecked: obj.p,
     inProgressTest: obj.t,
@@ -2928,6 +3051,9 @@ function sanitizeState(raw) {
           lastOrder: isValidOrder(rec.lastOrder, qLen)
             ? rec.lastOrder.slice()
             : Array.from({ length: qLen }, (_, i) => i),
+          lastOptionOrders: isValidOptionOrders(rec.lastOptionOrders, qLen)
+            ? rec.lastOptionOrders.map(o => o.slice())
+            : Array.from({ length: qLen }, () => [0, 1, 2, 3]),
           lastAnswers: rec.lastAnswers.slice(0, qLen).map(n => Number(n)),
           completedAt: rec.completedAt || null
         };
@@ -2975,6 +3101,17 @@ function sanitizeState(raw) {
     }
   }
 
+  if (raw.cooldowns && typeof raw.cooldowns === "object") {
+    for (const [lid, cd] of Object.entries(raw.cooldowns)) {
+      if (LESSON_BY_ID[lid] && cd && typeof cd === "object" && Number.isFinite(Number(cd.until))) {
+        base.cooldowns[lid] = {
+          until: Number(cd.until),
+          failStreak: Math.max(1, Number(cd.failStreak) || 1)
+        };
+      }
+    }
+  }
+
   // Restore analytics safely
   if (raw.analytics && typeof raw.analytics === "object") {
     const an = raw.analytics;
@@ -2992,6 +3129,7 @@ function sanitizeState(raw) {
             timeouts: Number(h.timeouts) || 0,
             focusLosses: Number(h.focusLosses) || 0,
             copyAttempts: Number(h.copyAttempts) || 0,
+            speedClick: Boolean(h.speedClick),
             device: h.device === "mobile" ? "mobile" : "pc",
             multiMonitor: Boolean(h.multiMonitor),
             reason: typeof h.reason === "string" ? h.reason : ""
@@ -3002,6 +3140,7 @@ function sanitizeState(raw) {
       totalFocusLosses: Number(an.totalFocusLosses) || 0,
       totalCopyAttempts: Number(an.totalCopyAttempts) || 0,
       totalAnnulled: Number(an.totalAnnulled) || 0,
+      totalSpeedClicks: Number(an.totalSpeedClicks) || 0,
       totalTimeSec: Number(an.totalTimeSec) || 0
     };
   }
@@ -3153,17 +3292,18 @@ function flushBeforeExit() {
   if (proctor.active && ui.view === "quiz") {
     // Closing/reloading during an active test aborts the attempt (Anti-AI)
     const durationSec = Math.max(1, Math.round((Date.now() - (proctor.startedAt || Date.now())) / 1000));
-    const answeredCount = proctor.questionTimes.length;
+    const answeredCount = proctor.questionTimesMs.length;
     recordAnalyticsAttempt({
       id: proctor.lessonId || ui.lessonId,
       ts: Date.now(),
       score: null,
       status: "aborted",
       durationSec,
-      avgSec: answeredCount > 0 ? Math.round((durationSec / answeredCount) * 10) / 10 : durationSec,
+      avgSec: answeredCount > 0 ? Math.round((proctor.questionTimesMs.reduce((a, b) => a + b, 0) / answeredCount) / 100) / 10 : durationSec,
       timeouts: proctor.timeouts,
       focusLosses: proctor.focusLosses,
       copyAttempts: proctor.copyAttempts,
+      speedClick: false,
       device: proctor.isDesktop ? "pc" : "mobile",
       multiMonitor: proctor.multiMonitor,
       reason: "exit"
@@ -3365,17 +3505,18 @@ function confirmLeaveActiveQuiz(onConfirmLeave) {
     t("modalAbortQuizConfirm"),
     () => {
       const durationSec = Math.max(1, Math.round((Date.now() - (proctor.startedAt || Date.now())) / 1000));
-      const answeredCount = proctor.questionTimes.length;
+      const answeredCount = proctor.questionTimesMs.length;
       recordAnalyticsAttempt({
         id: proctor.lessonId || ui.lessonId,
         ts: Date.now(),
         score: null,
         status: "aborted",
         durationSec,
-        avgSec: answeredCount > 0 ? Math.round((durationSec / answeredCount) * 10) / 10 : durationSec,
+        avgSec: answeredCount > 0 ? Math.round((proctor.questionTimesMs.reduce((a, b) => a + b, 0) / answeredCount) / 100) / 10 : durationSec,
         timeouts: proctor.timeouts,
         focusLosses: proctor.focusLosses,
         copyAttempts: proctor.copyAttempts,
+        speedClick: false,
         device: proctor.isDesktop ? "pc" : "mobile",
         multiMonitor: proctor.multiMonitor,
         reason: "exit"
@@ -3445,7 +3586,13 @@ function startOrResumeQuiz(lessonId, forceRestart = true) {
   const lesson = LESSON_BY_ID[lessonId];
   if (!lesson || !isLessonUnlocked(lesson)) return;
 
-  // In Anti-AI mode every quiz launch starts a fresh shuffled attempt so questions cannot be looked up offline
+  const cdSec = getCooldownRemainingSec(lessonId);
+  if (cdSec > 0) {
+    showToast(t("cooldownToast", { time: formatMMSS(cdSec) }));
+    return;
+  }
+
+  // Anti-brute-force: fresh shuffled question order AND shuffled option order on every attempt
   const prevOrder = state.completedLessons[lessonId]
     ? state.completedLessons[lessonId].lastOrder
     : null;
@@ -3453,6 +3600,7 @@ function startOrResumeQuiz(lessonId, forceRestart = true) {
     lessonId,
     currentIndex: 0,
     questionOrder: createShuffledOrder(lesson.questions.length, prevOrder),
+    optionOrders: createRandomOptionOrders(lesson.questions.length),
     answers: [],
     selectedOption: null
   };
@@ -3476,25 +3624,32 @@ function submitCurrentAnswer(isTimeout = false) {
   if (!lesson || !prog || prog.lessonId !== lesson.id) return;
 
   const now = Date.now();
-  const qSec = Math.max(1, Math.round((now - (proctor.questionStartedAt || now)) / 1000));
-  proctor.questionTimes.push(qSec);
+  const qMs = Math.max(50, now - (proctor.questionStartedAt || now));
+  proctor.questionTimesMs.push(qMs);
 
-  const chosen = isTimeout ? -1 : ui.selectedOption;
-  prog.answers.push(chosen);
+  const stepIdx = prog.currentIndex;
+  const optOrder = isValidOptionOrders(prog.optionOrders, lesson.questions.length)
+    ? prog.optionOrders[stepIdx]
+    : [0, 1, 2, 3];
+  const chosenOrig = isTimeout ? -1 : optOrder[ui.selectedOption];
+  prog.answers.push(chosenOrig);
   prog.currentIndex = prog.answers.length;
   ui.selectedOption = null;
 
   if (prog.answers.length >= lesson.questions.length) {
-    // Grade test ONLY at the end using the attempt's shuffled question order
+    // Grade test ONLY at the end using original option indices
     const key = getAnswerKey();
     const order = isValidOrder(prog.questionOrder, lesson.questions.length)
       ? prog.questionOrder
       : Array.from({ length: lesson.questions.length }, (_, i) => i);
+    const optOrders = isValidOptionOrders(prog.optionOrders, lesson.questions.length)
+      ? prog.optionOrders.map(o => o.slice())
+      : Array.from({ length: lesson.questions.length }, () => [0, 1, 2, 3]);
 
     let score = 0;
-    order.forEach((qIdx, stepIdx) => {
+    order.forEach((qIdx, sIdx) => {
       const q = lesson.questions[qIdx];
-      if (prog.answers[stepIdx] === key[q.id].c) score++;
+      if (prog.answers[sIdx] === key[q.id].c) score++;
     });
 
     const passedThisAttempt = score >= PASS_SCORE;
@@ -3503,8 +3658,15 @@ function submitCurrentAnswer(isTimeout = false) {
     const isPassedEver = bestScore >= PASS_SCORE;
     const wasFrontier = lesson.globalIndex === state.unlockedIndex;
 
-    const durationSec = Math.max(1, Math.round((now - (proctor.startedAt || now)) / 1000));
-    const avgSec = Math.round((durationSec / lesson.questions.length) * 10) / 10;
+    const totalMs = Math.max(100, now - (proctor.startedAt || now));
+    const durationSec = Math.max(1, Math.round(totalMs / 1000));
+    const avgSec = Math.round((proctor.questionTimesMs.reduce((a, b) => a + b, 0) / lesson.questions.length) / 100) / 10;
+    const speedClick = isSpeedClickAttempt(proctor.questionTimesMs);
+
+    if (speedClick) {
+      if (!state.analytics) state.analytics = defaultAnalytics();
+      state.analytics.totalSpeedClicks = (state.analytics.totalSpeedClicks || 0) + 1;
+    }
 
     recordAnalyticsAttempt({
       id: lesson.id,
@@ -3516,6 +3678,7 @@ function submitCurrentAnswer(isTimeout = false) {
       timeouts: proctor.timeouts,
       focusLosses: proctor.focusLosses,
       copyAttempts: proctor.copyAttempts,
+      speedClick,
       device: proctor.isDesktop ? "pc" : "mobile",
       multiMonitor: proctor.multiMonitor,
       reason: ""
@@ -3530,9 +3693,16 @@ function submitCurrentAnswer(isTimeout = false) {
       lastPassed: passedThisAttempt,
       attempts: prev ? prev.attempts + 1 : 1,
       lastOrder: order.slice(),
+      lastOptionOrders: optOrders,
       lastAnswers: prog.answers.slice(),
       completedAt: new Date().toISOString()
     };
+
+    if (passedThisAttempt) {
+      clearCooldown(lesson.id);
+    } else if (!isPassedEver) {
+      applyFailCooldown(lesson.id);
+    }
 
     if (wasFrontier && passedThisAttempt && state.unlockedIndex < ALL_LESSONS.length) {
       state.unlockedIndex = lesson.globalIndex + 1;
@@ -3591,6 +3761,7 @@ function render() {
     app.innerHTML = renderAnalytics();
     bindAnalyticsEvents();
   }
+  syncCooldownTicker();
 }
 
 function isDayExpanded(dayObj) {
@@ -3655,12 +3826,15 @@ function renderDashboard() {
       else if (isActive) rowClasses.push("lesson-active");
       else if (!lUnlocked) rowClasses.push("lesson-locked");
 
+      const cdSec = getCooldownRemainingSec(v.id);
       const icon = lDone ? "✓" : (lUnlocked ? "▶" : "🔒");
       let rightBadge = "";
       if (inProg) {
         rightBadge = `<span class="badge badge-progress">${escapeHtml(t("lessonBadgeInProg", { q: state.inProgressTest.answers.length + 1 }))}</span>`;
       } else if (lDone) {
         rightBadge = `<span class="badge badge-done">${escapeHtml(t("lessonBadgeDone", { score: rec.bestScore }))}</span>`;
+      } else if (cdSec > 0) {
+        rightBadge = `<span class="badge badge-failed" data-cooldown-lesson="${v.id}" data-cooldown-mode="badge">${escapeHtml(t("cooldownBadge", { time: formatMMSS(cdSec) }))}</span>`;
       } else if (rec && !rec.passed) {
         rightBadge = `<span class="badge badge-failed">${escapeHtml(t("lessonBadgeFailed", { score: rec.lastScore }))}</span>`;
       } else if (isActive) {
@@ -3857,7 +4031,8 @@ function computeAnalyticsSummary() {
     return { day: dayObj.day, title: L(dayObj.title), pct, attempts: scored.length };
   });
 
-  const totalViolations = (an.totalFocusLosses || 0) + (an.totalCopyAttempts || 0) + (an.totalAnnulled || 0);
+  const totalSpeedClicks = an.totalSpeedClicks || 0;
+  const totalViolations = (an.totalFocusLosses || 0) + (an.totalCopyAttempts || 0) + (an.totalAnnulled || 0) + totalSpeedClicks;
   return {
     stats,
     hist,
@@ -3872,6 +4047,7 @@ function computeAnalyticsSummary() {
     totalFocusLosses: an.totalFocusLosses || 0,
     totalCopyAttempts: an.totalCopyAttempts || 0,
     totalAnnulled: an.totalAnnulled || 0,
+    totalSpeedClicks,
     totalViolations,
     dayStats
   };
@@ -3891,7 +4067,7 @@ function buildCoachReportText() {
     `🎯 ${t("kpiFirstTry")}: ${a.hasFirstScores ? a.firstTryPct + "%" : "—"} | ${t("statAvg")}: ${a.stats.completedCount > 0 ? a.stats.avgPct + "%" : "—"}`,
     `📝 ${t("kpiAttempts")}: ${a.hist.length} (✓ ${a.passedCount} / ✕ ${a.failedCount} / 🚫 ${a.annulledCount})`,
     `⏱ ${t("kpiSpeed")}: ${a.avgSecPerQ > 0 ? a.avgSecPerQ + "s" : "—"} | ${formatDurationShort(a.totalTimeSec)}`,
-    `🛡️ ${t("kpiIntegrity")}: ${a.totalViolations === 0 ? t("kpiIntegrityClean") : t("kpiIntegrityFlag", { n: a.totalViolations })} (${t("kpiIntegritySub", { fl: a.totalFocusLosses, ca: a.totalCopyAttempts, an: a.totalAnnulled })})`,
+    `🛡️ ${t("kpiIntegrity")}: ${a.totalViolations === 0 ? t("kpiIntegrityClean") : t("kpiIntegrityFlag", { n: a.totalViolations })} (${t("kpiIntegritySub", { fl: a.totalFocusLosses, ca: a.totalCopyAttempts, an: a.totalAnnulled })}${a.totalSpeedClicks > 0 ? " · ⚡ " + a.totalSpeedClicks : ""})`,
     `💻 ${t("kpiDevice")}: ${devStr}`,
     "",
     isUk ? "По днях:" : "По дням:"
@@ -3937,11 +4113,12 @@ function renderAnalytics() {
         else stBadge = `<span class="badge badge-locked">${escapeHtml(t("stAborted"))}</span>`;
 
         const flags = [];
-        if (h.focusLosses === 0 && h.copyAttempts === 0 && h.status !== "annulled") {
+        if (h.focusLosses === 0 && h.copyAttempts === 0 && !h.speedClick && h.status !== "annulled") {
           flags.push(`<span class="badge badge-done">${escapeHtml(t("flagClean"))}</span>`);
         } else {
           if (h.focusLosses > 0) flags.push(`<span class="badge badge-failed">${escapeHtml(t("flagFocus", { n: h.focusLosses }))}</span>`);
           if (h.copyAttempts > 0) flags.push(`<span class="badge badge-failed">${escapeHtml(t("flagCopy", { n: h.copyAttempts }))}</span>`);
+          if (h.speedClick) flags.push(`<span class="badge badge-failed">${escapeHtml(t("flagSpeedClick"))}</span>`);
         }
         if (h.timeouts > 0) flags.push(`<span class="badge badge-current">${escapeHtml(t("flagTimeouts", { n: h.timeouts }))}</span>`);
         if (h.multiMonitor) flags.push(`<span class="badge badge-progress">${escapeHtml(t("flagMultiMon"))}</span>`);
@@ -4001,7 +4178,7 @@ function renderAnalytics() {
         <div class="analytics-kpi ${isClean ? "clean" : "flagged"}">
           <div class="stat-label">${escapeHtml(t("kpiIntegrity"))}</div>
           <div class="stat-val" style="color:${isClean ? "var(--green)" : "#ff9c95"}">${escapeHtml(isClean ? t("kpiIntegrityClean") : t("kpiIntegrityFlag", { n: a.totalViolations }))}</div>
-          <div class="stat-sub">${escapeHtml(t("kpiIntegritySub", { fl: a.totalFocusLosses, ca: a.totalCopyAttempts, an: a.totalAnnulled }))}</div>
+          <div class="stat-sub">${escapeHtml(t("kpiIntegritySub", { fl: a.totalFocusLosses, ca: a.totalCopyAttempts, an: a.totalAnnulled }))}${a.totalSpeedClicks > 0 ? ` · ⚡ ${a.totalSpeedClicks}` : ""}</div>
         </div>
         <div class="analytics-kpi">
           <div class="stat-label">${escapeHtml(t("kpiDevice"))}</div>
@@ -4096,6 +4273,7 @@ function renderLesson() {
   }
 
   const env = detectDeviceEnv();
+  const cdSec = getCooldownRemainingSec(lesson.id);
   const annulledBanner = ui.lastAnnulledInfo && ui.lastAnnulledInfo.lessonId === lesson.id ? `
     <div class="fail-banner" style="margin-top:14px;">
       <div class="fail-banner-title">${escapeHtml(t("antiAiAnnulledTitle"))}</div>
@@ -4142,11 +4320,13 @@ function renderLesson() {
         <div class="lesson-cta-box">
           <div class="lesson-cta-text">
             <h3>${escapeHtml(ctaTitle)}</h3>
-            <p>${escapeHtml(ctaDesc)}</p>
+            <p>${escapeHtml(cdSec > 0 ? t("cooldownHint") : ctaDesc)}</p>
           </div>
           <div class="lesson-cta-actions">
-            ${rec && !inProg ? `<button class="btn btn-secondary" id="viewLastResultsBtn">${escapeHtml(rec.passed ? t("viewReviewBtn") : t("viewLastAttemptBtn"))}</button>` : ""}
-            <button class="btn ${rec && rec.passed && !inProg ? "btn-gold" : "btn-primary"}" id="startQuizBtn">${escapeHtml(primaryBtnText)}</button>
+            ${rec && rec.passed && !inProg ? `<button class="btn btn-secondary" id="viewLastResultsBtn">${escapeHtml(t("viewReviewBtn"))}</button>` : ""}
+            <button class="btn ${rec && rec.passed && !inProg ? "btn-gold" : "btn-primary"}" id="startQuizBtn" ${cdSec > 0 ? `disabled data-cooldown-lesson="${lesson.id}" data-cooldown-mode="btn"` : ""}>
+              ${escapeHtml(cdSec > 0 ? t("cooldownBtn", { time: formatMMSS(cdSec) }) : primaryBtnText)}
+            </button>
           </div>
         </div>
 
@@ -4228,15 +4408,20 @@ function renderQuiz() {
     return `<div class="${cls}"></div>`;
   }).join("");
 
-  const optsHtml = optionsArr.map((optText, i) => {
-    const selected = ui.selectedOption === i;
-    return `
-      <button class="option-btn ${selected ? "selected" : ""}" data-opt-index="${i}">
-        <span class="option-letter">${LETTERS[i]}</span>
-        <span>${escapeHtml(optText)}</span>
-      </button>
-    `;
-  }).join("");
+  const optsHtml = (() => {
+    const optOrder = isValidOptionOrders(prog.optionOrders, lesson.questions.length)
+      ? prog.optionOrders[idx]
+      : [0, 1, 2, 3];
+    return optOrder.map((origIdx, slotIdx) => {
+      const selected = ui.selectedOption === slotIdx;
+      return `
+        <button class="option-btn ${selected ? "selected" : ""}" data-opt-index="${slotIdx}">
+          <span class="option-letter">${LETTERS[slotIdx]}</span>
+          <span>${escapeHtml(optionsArr[origIdx])}</span>
+        </button>
+      `;
+    }).join("");
+  })();
 
   return `
     <div class="container-narrow">
@@ -4365,6 +4550,7 @@ function renderResults() {
   const nextLesson = ALL_LESSONS[lesson.globalIndex + 1] || null;
   const canProceedNext = isPassedEver;
   const isEndOfDay = lesson.videoNumber === 3 && isPassedEver;
+  const cdSec = getCooldownRemainingSec(lesson.id);
 
   let topBanner = "";
   if (!passedThisAttempt) {
@@ -4373,12 +4559,15 @@ function renderResults() {
         <div class="fail-banner-title">${escapeHtml(t("failBannerTitle", { wrong: wrongCount }))}</div>
         <div class="fail-banner-text">
           ${escapeHtml(isPassedEver ? t("failBannerTextPassed") : t("failBannerTextLocked"))}
+          ${cdSec > 0 ? `<br><span style="opacity:0.9;">${escapeHtml(t("cooldownHint"))}</span>` : ""}
         </div>
         <div class="fail-banner-actions">
           <a class="btn btn-secondary" href="${escapeHtml(lesson.url)}" target="_blank" rel="noopener noreferrer">
             ${escapeHtml(t("rewatchYtBtn"))}
           </a>
-          <button class="btn btn-primary" id="bannerRetakeBtn">${escapeHtml(t("retakeNewOrderBtn"))}</button>
+          <button class="btn btn-primary" id="bannerRetakeBtn" ${cdSec > 0 ? `disabled data-cooldown-lesson="${lesson.id}" data-cooldown-mode="btn"` : ""}>
+            ${escapeHtml(cdSec > 0 ? t("cooldownBtn", { time: formatMMSS(cdSec) }) : t("retakeNewOrderBtn"))}
+          </button>
         </div>
       </div>
     `;
@@ -4402,53 +4591,73 @@ function renderResults() {
     }
   }
 
+  // Anti-brute-force: hide per-question breakdown completely until passed (>= 8/10)
   const showFullSolutions = isPassedEver;
+  const optOrders = isValidOptionOrders(rec.lastOptionOrders, total)
+    ? rec.lastOptionOrders
+    : Array.from({ length: total }, () => [0, 1, 2, 3]);
 
-  const itemsHtml = order.map((qIdx, stepIdx) => {
-    const q = lesson.questions[qIdx];
-    const opts = L(q.options);
-    const userChoice = rec.lastAnswers[stepIdx];
-    const ansObj = key[q.id];
-    const isCorrect = userChoice === ansObj.c;
-
-    if (ui.reviewFilter === "wrong" && isCorrect) return "";
-    if (ui.reviewFilter === "correct" && !isCorrect) return "";
-
-    return `
-      <div class="review-item ${isCorrect ? "correct" : "wrong"}">
-        <div class="review-q">
-          <span>${stepIdx + 1}. ${escapeHtml(L(q.text))}</span>
-          <span class="badge ${isCorrect ? "badge-done" : "badge-failed"}">
-            ${escapeHtml(isCorrect ? t("badgeCorrect") : t("badgeWrong"))}
-          </span>
-        </div>
-        ${isCorrect
-          ? `<div class="review-ans-row ans-correct"><strong>${escapeHtml(t("yourAnswer", { letter: LETTERS[userChoice] }))}</strong> ${escapeHtml(opts[userChoice])}</div>`
-          : `
-            <div class="review-ans-row ans-wrong">${userChoice >= 0 && userChoice < 4
-              ? `<strong>${escapeHtml(t("yourAnswer", { letter: LETTERS[userChoice] }))}</strong> ${escapeHtml(opts[userChoice])}`
-              : `<strong>⏱ ${escapeHtml(t("timeoutAnswerText"))}</strong>`
-            }</div>
-            ${showFullSolutions
-              ? `<div class="review-ans-row ans-correct"><strong>${escapeHtml(t("correctAnswer", { letter: LETTERS[ansObj.c] }))}</strong> ${escapeHtml(opts[ansObj.c])}</div>`
-              : ""
-            }
-          `
-        }
-        ${showFullSolutions
-          ? `<div class="review-expl"><strong>${escapeHtml(t("explanationLabel"))}</strong> ${escapeHtml(L(ansObj.e))}</div>`
-          : (!isCorrect
-              ? `<div class="review-expl"><strong>${escapeHtml(t("hintLabel"))}</strong> ${escapeHtml(t("hintText"))}</div>`
-              : ""
-            )
-        }
+  let reviewSectionHtml = "";
+  if (!showFullSolutions) {
+    reviewSectionHtml = `
+      <div class="review-item" style="border-left-color:var(--gold);padding:18px;">
+        <div style="font-weight:700;font-size:15px;color:var(--gold);margin-bottom:6px;">${escapeHtml(t("reviewLockedTitle"))}</div>
+        <div style="font-size:13.5px;color:var(--text-muted);line-height:1.5;">${escapeHtml(t("reviewLockedDesc"))}</div>
       </div>
     `;
-  }).join("");
+  } else {
+    const itemsHtml = order.map((qIdx, stepIdx) => {
+      const q = lesson.questions[qIdx];
+      const opts = L(q.options);
+      const optOrd = optOrders[stepIdx] || [0, 1, 2, 3];
+      const userChoice = rec.lastAnswers[stepIdx];
+      const ansObj = key[q.id];
+      const isCorrect = userChoice === ansObj.c;
 
-  const emptyFilterMsg = !itemsHtml.trim()
-    ? `<div class="review-item" style="text-align:center;color:var(--text-muted);">${escapeHtml(t("emptyFilter"))}</div>`
-    : itemsHtml;
+      if (ui.reviewFilter === "wrong" && isCorrect) return "";
+      if (ui.reviewFilter === "correct" && !isCorrect) return "";
+
+      const userSlot = optOrd.indexOf(userChoice);
+      const corrSlot = optOrd.indexOf(ansObj.c);
+      const userLetter = LETTERS[userSlot >= 0 ? userSlot : userChoice] || "?";
+      const corrLetter = LETTERS[corrSlot >= 0 ? corrSlot : ansObj.c] || "?";
+
+      return `
+        <div class="review-item ${isCorrect ? "correct" : "wrong"}">
+          <div class="review-q">
+            <span>${stepIdx + 1}. ${escapeHtml(L(q.text))}</span>
+            <span class="badge ${isCorrect ? "badge-done" : "badge-failed"}">
+              ${escapeHtml(isCorrect ? t("badgeCorrect") : t("badgeWrong"))}
+            </span>
+          </div>
+          ${isCorrect
+            ? `<div class="review-ans-row ans-correct"><strong>${escapeHtml(t("yourAnswer", { letter: userLetter }))}</strong> ${escapeHtml(opts[userChoice])}</div>`
+            : `
+              <div class="review-ans-row ans-wrong">${userChoice >= 0 && userChoice < 4
+                ? `<strong>${escapeHtml(t("yourAnswer", { letter: userLetter }))}</strong> ${escapeHtml(opts[userChoice])}`
+                : `<strong>⏱ ${escapeHtml(t("timeoutAnswerText"))}</strong>`
+              }</div>
+              <div class="review-ans-row ans-correct"><strong>${escapeHtml(t("correctAnswer", { letter: corrLetter }))}</strong> ${escapeHtml(opts[ansObj.c])}</div>
+            `
+          }
+          <div class="review-expl"><strong>${escapeHtml(t("explanationLabel"))}</strong> ${escapeHtml(L(ansObj.e))}</div>
+        </div>
+      `;
+    }).join("");
+
+    const emptyFilterMsg = !itemsHtml.trim()
+      ? `<div class="review-item" style="text-align:center;color:var(--text-muted);">${escapeHtml(t("emptyFilter"))}</div>`
+      : itemsHtml;
+
+    reviewSectionHtml = `
+      <div class="filter-tabs">
+        <button class="filter-tab ${ui.reviewFilter === "all" ? "active" : ""}" data-filter="all">${escapeHtml(t("filterAll", { total }))}</button>
+        <button class="filter-tab ${ui.reviewFilter === "wrong" ? "active" : ""}" data-filter="wrong">${escapeHtml(t("filterWrong", { wrong: wrongCount }))}</button>
+        <button class="filter-tab ${ui.reviewFilter === "correct" ? "active" : ""}" data-filter="correct">${escapeHtml(t("filterCorrect", { score }))}</button>
+      </div>
+      <div class="review-list">${emptyFilterMsg}</div>
+    `;
+  }
 
   const practiceBlock = isEndOfDay ? `
     <div class="practice-box" style="margin-top:20px;">
@@ -4486,21 +4695,15 @@ function renderResults() {
           </div>
         </div>
 
-        <div class="filter-tabs">
-          <button class="filter-tab ${ui.reviewFilter === "all" ? "active" : ""}" data-filter="all">${escapeHtml(t("filterAll", { total }))}</button>
-          <button class="filter-tab ${ui.reviewFilter === "wrong" ? "active" : ""}" data-filter="wrong">${escapeHtml(t("filterWrong", { wrong: wrongCount }))}</button>
-          <button class="filter-tab ${ui.reviewFilter === "correct" ? "active" : ""}" data-filter="correct">${escapeHtml(t("filterCorrect", { score }))}</button>
-        </div>
-
-        <div class="review-list">
-          ${emptyFilterMsg}
-        </div>
+        ${reviewSectionHtml}
 
         ${practiceBlock}
 
         <div class="result-actions">
           <div style="display:flex;gap:10px;flex-wrap:wrap;">
-            <button class="btn ${canProceedNext ? "btn-secondary" : "btn-primary"}" id="retakeTestBtn">${escapeHtml(canProceedNext ? t("ctaRetakeShort") : t("retakeNewOrderShort"))}</button>
+            <button class="btn ${canProceedNext ? "btn-secondary" : "btn-primary"}" id="retakeTestBtn" ${cdSec > 0 ? `disabled data-cooldown-lesson="${lesson.id}" data-cooldown-mode="btn"` : ""}>
+              ${escapeHtml(cdSec > 0 ? t("cooldownBtn", { time: formatMMSS(cdSec) }) : (canProceedNext ? t("ctaRetakeShort") : t("retakeNewOrderShort")))}
+            </button>
             <button class="btn btn-secondary" id="backToLessonBtn">${escapeHtml(t("backToVideoBtn"))}</button>
           </div>
           ${canProceedNext
@@ -4610,7 +4813,8 @@ function computeAnalyticsSummary() {
     return { day: dayObj.day, title: L(dayObj.title), pct, attempts: scored.length };
   });
 
-  const totalViolations = (an.totalFocusLosses || 0) + (an.totalCopyAttempts || 0) + (an.totalAnnulled || 0);
+  const totalSpeedClicks = an.totalSpeedClicks || 0;
+  const totalViolations = (an.totalFocusLosses || 0) + (an.totalCopyAttempts || 0) + (an.totalAnnulled || 0) + totalSpeedClicks;
   return {
     stats,
     hist,
@@ -4625,6 +4829,7 @@ function computeAnalyticsSummary() {
     totalFocusLosses: an.totalFocusLosses || 0,
     totalCopyAttempts: an.totalCopyAttempts || 0,
     totalAnnulled: an.totalAnnulled || 0,
+    totalSpeedClicks,
     totalViolations,
     dayStats
   };
@@ -4644,7 +4849,7 @@ function buildCoachReportText() {
     `🎯 ${t("kpiFirstTry")}: ${a.hasFirstScores ? a.firstTryPct + "%" : "—"} | ${t("statAvg")}: ${a.stats.completedCount > 0 ? a.stats.avgPct + "%" : "—"}`,
     `📝 ${t("kpiAttempts")}: ${a.hist.length} (✓ ${a.passedCount} / ✕ ${a.failedCount} / 🚫 ${a.annulledCount})`,
     `⏱ ${t("kpiSpeed")}: ${a.avgSecPerQ > 0 ? a.avgSecPerQ + "s" : "—"} | ${formatDurationShort(a.totalTimeSec)}`,
-    `🛡️ ${t("kpiIntegrity")}: ${a.totalViolations === 0 ? t("kpiIntegrityClean") : t("kpiIntegrityFlag", { n: a.totalViolations })} (${t("kpiIntegritySub", { fl: a.totalFocusLosses, ca: a.totalCopyAttempts, an: a.totalAnnulled })})`,
+    `🛡️ ${t("kpiIntegrity")}: ${a.totalViolations === 0 ? t("kpiIntegrityClean") : t("kpiIntegrityFlag", { n: a.totalViolations })} (${t("kpiIntegritySub", { fl: a.totalFocusLosses, ca: a.totalCopyAttempts, an: a.totalAnnulled })}${a.totalSpeedClicks > 0 ? " · ⚡ " + a.totalSpeedClicks : ""})`,
     `💻 ${t("kpiDevice")}: ${devStr}`,
     "",
     isUk ? "По днях:" : "По дням:"
@@ -4690,11 +4895,12 @@ function renderAnalytics() {
         else stBadge = `<span class="badge badge-locked">${escapeHtml(t("stAborted"))}</span>`;
 
         const flags = [];
-        if (h.focusLosses === 0 && h.copyAttempts === 0 && h.status !== "annulled") {
+        if (h.focusLosses === 0 && h.copyAttempts === 0 && !h.speedClick && h.status !== "annulled") {
           flags.push(`<span class="badge badge-done">${escapeHtml(t("flagClean"))}</span>`);
         } else {
           if (h.focusLosses > 0) flags.push(`<span class="badge badge-failed">${escapeHtml(t("flagFocus", { n: h.focusLosses }))}</span>`);
           if (h.copyAttempts > 0) flags.push(`<span class="badge badge-failed">${escapeHtml(t("flagCopy", { n: h.copyAttempts }))}</span>`);
+          if (h.speedClick) flags.push(`<span class="badge badge-failed">${escapeHtml(t("flagSpeedClick"))}</span>`);
         }
         if (h.timeouts > 0) flags.push(`<span class="badge badge-current">${escapeHtml(t("flagTimeouts", { n: h.timeouts }))}</span>`);
         if (h.multiMonitor) flags.push(`<span class="badge badge-progress">${escapeHtml(t("flagMultiMon"))}</span>`);
@@ -4754,7 +4960,7 @@ function renderAnalytics() {
         <div class="analytics-kpi ${isClean ? "clean" : "flagged"}">
           <div class="stat-label">${escapeHtml(t("kpiIntegrity"))}</div>
           <div class="stat-val" style="color:${isClean ? "var(--green)" : "#ff9c95"}">${escapeHtml(isClean ? t("kpiIntegrityClean") : t("kpiIntegrityFlag", { n: a.totalViolations }))}</div>
-          <div class="stat-sub">${escapeHtml(t("kpiIntegritySub", { fl: a.totalFocusLosses, ca: a.totalCopyAttempts, an: a.totalAnnulled }))}</div>
+          <div class="stat-sub">${escapeHtml(t("kpiIntegritySub", { fl: a.totalFocusLosses, ca: a.totalCopyAttempts, an: a.totalAnnulled }))}${a.totalSpeedClicks > 0 ? ` · ⚡ ${a.totalSpeedClicks}` : ""}</div>
         </div>
         <div class="analytics-kpi">
           <div class="stat-label">${escapeHtml(t("kpiDevice"))}</div>
@@ -5038,6 +5244,8 @@ function unlockWithKeyBytes(keyBytes, persistKey = true) {
 
 function lockCourse() {
   flushBeforeExit();
+  stopProctor(true);
+  if (cooldownTickId) { clearInterval(cooldownTickId); cooldownTickId = null; }
   clearSavedUnlockKey();
   isUnlocked = false;
   COURSE = null;
